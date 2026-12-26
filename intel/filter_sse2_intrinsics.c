@@ -406,3 +406,266 @@ png_read_filter_row_paeth4_sse2(png_row_infop row_info, png_bytep row,
 
 #endif /* PNG_INTEL_SSE_IMPLEMENTATION > 0 */
 #endif /* READ */
+
+#ifdef PNG_WRITE_FILTER_SUPPORTED
+#if PNG_INTEL_SSE_IMPLEMENTATION > 0
+
+#include <immintrin.h>
+
+/* Unlike the read filters, where each pixel depends on the one before it, the
+ * write filters only look at bytes that are already there, so sixteen bytes can
+ * be filtered at a time whatever the size of a pixel.  In what follows a is the
+ * byte to the left, b the byte above and c the byte above a.
+ */
+
+/* (a + b) / 2, rounded down; pavgb rounds up. */
+static __m128i
+average_u8(__m128i a, __m128i b)
+{
+   return _mm_sub_epi8(_mm_avg_epu8(a, b),
+       _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1)));
+}
+
+/* Bytewise c ? t : e. */
+static __m128i
+select_u8(__m128i c, __m128i t, __m128i e)
+{
+#if PNG_INTEL_SSE_IMPLEMENTATION >= 3
+   return _mm_blendv_epi8(e, t, c);
+#else
+   return _mm_or_si128(_mm_and_si128(c, t), _mm_andnot_si128(c, e));
+#endif
+}
+
+/* Whichever of a, b and c is nearest to p = a+b-c, ties going to a, then to b,
+ * then to c.
+ *
+ * With lo and hi the smaller and the larger of a and b, |p-hi| == |c-lo| and
+ * |p-lo| == |hi-c|.  If c is between lo and hi then |p-c| is the difference of
+ * those two distances.  If it is not then p is beyond lo or hi on the other side,
+ * so that one is the nearest; the subtraction below that would be negative gives
+ * 0 and selects it.
+ *
+ * It does not matter which of lo and hi is a: if they are equally far from p
+ * then either p == c, which selects c, or a == b, and so lo == hi.
+ */
+static __m128i
+paeth_u8(__m128i a, __m128i b, __m128i c)
+{
+   __m128i lo = _mm_min_epu8(a, b), hi = _mm_max_epu8(a, b);
+   __m128i phi = _mm_subs_epu8(c, lo), plo = _mm_subs_epu8(hi, c);
+   __m128i smallest = _mm_min_epu8(phi, plo);
+   __m128i pc = _mm_sub_epi8(_mm_max_epu8(phi, plo), smallest);
+   __m128i use_hi = _mm_cmpeq_epi8(smallest, phi);
+   __m128i not_c = _mm_cmpeq_epi8(_mm_min_epu8(smallest, pc), smallest);
+
+   return select_u8(not_c, select_u8(use_hi, hi, lo), c);
+}
+
+/* Both halves of a sum. */
+static size_t
+total(__m128i sum)
+{
+   size_t result;
+
+   /* The caller has checked that the total fits in a size_t. */
+   sum = _mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum));
+   memcpy(&result, &sum, sizeof result);
+   return result;
+}
+
+/* Return the filter in 'filters' (a set of PNG_FILTER_ flags) that has the
+ * smallest sum of distances from zero, the first of them if there is a tie.
+ */
+static unsigned int
+select_filter(png_const_bytep row, png_const_bytep prev, size_t row_bytes,
+    size_t bpp, unsigned int filters)
+{
+   /* The last n bytes of sixteen: loaded from last_bytes+n. */
+   static const png_byte last_bytes[32] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      255, 255, 255, 255, 255, 255, 255, 255,
+      255, 255, 255, 255, 255, 255, 255, 255
+   };
+   __m128i none_sum = _mm_setzero_si128();
+   __m128i sub_sum = none_sum, up_sum = none_sum;
+   __m128i avg_sum = none_sum, paeth_sum = none_sum;
+   size_t sums[5], mins = PNG_SIZE_MAX - 256; /* as png_write_find_filter */
+   size_t i;
+   unsigned int filter, best = PNG_FILTER_NONE;
+   int use_prev =
+      (filters & (PNG_FILTER_UP | PNG_FILTER_AVG | PNG_FILTER_PAETH)) != 0;
+   int use_both = (filters & (PNG_FILTER_AVG | PNG_FILTER_PAETH)) != 0;
+
+   memset(sums, 0, sizeof sums);
+
+   /* The first pixel has nothing to its left. */
+   for (i = 0; i < bpp; i++)
+   {
+      unsigned int b = use_prev ? prev[i] : 0;
+      unsigned int none = row[i];
+      unsigned int up = (none - b) & 0xff;
+      unsigned int avg = (none - b / 2) & 0xff;
+
+      sums[0] += (none < 128) ? none : 256 - none;
+      sums[2] += (up < 128) ? up : 256 - up;
+      sums[3] += (avg < 128) ? avg : 256 - avg;
+   }
+
+   sums[1] = sums[0];
+   sums[4] = sums[2];
+
+   /* From here on everything is 128 higher, modulo 256.  That makes the distance
+    * of a signed byte from zero the distance of an unsigned one from 128, which
+    * psadbw finds and adds up in one go.
+    */
+   while (i < row_bytes)
+   {
+      size_t left = row_bytes - i;
+      __m128i bias = _mm_set1_epi8(-128);
+      __m128i none, sub, up, avg, paeth;
+
+      /* Read the end of the row again rather than go past it. */
+      if (left < 16)
+         i = row_bytes - 16;
+
+      none = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(row + i)), bias);
+      sub = _mm_loadu_si128((const __m128i*)(row + i - bpp));
+      up = avg = paeth = bias;
+
+      if (use_prev)
+      {
+         __m128i b = _mm_loadu_si128((const __m128i*)(prev + i));
+
+         if (use_both)
+         {
+            __m128i c = _mm_loadu_si128((const __m128i*)(prev + i - bpp));
+
+            avg = _mm_sub_epi8(none, average_u8(sub, b));
+            paeth = _mm_sub_epi8(none, paeth_u8(sub, b, c));
+         }
+
+         up = _mm_sub_epi8(none, b);
+      }
+
+      sub = _mm_sub_epi8(none, sub);
+
+      /* What has been read twice must be counted once. */
+      if (left < 16)
+      {
+         __m128i mask = _mm_loadu_si128((const __m128i*)(last_bytes + left));
+
+         none = _mm_and_si128(none, mask);
+         sub = _mm_and_si128(sub, mask);
+         up = _mm_and_si128(up, mask);
+         avg = _mm_and_si128(avg, mask);
+         paeth = _mm_and_si128(paeth, mask);
+         bias = _mm_and_si128(bias, mask);
+      }
+
+      none_sum = _mm_add_epi64(none_sum, _mm_sad_epu8(none, bias));
+      sub_sum = _mm_add_epi64(sub_sum, _mm_sad_epu8(sub, bias));
+
+      if (use_prev)
+         up_sum = _mm_add_epi64(up_sum, _mm_sad_epu8(up, bias));
+
+      if (use_both)
+      {
+         avg_sum = _mm_add_epi64(avg_sum, _mm_sad_epu8(avg, bias));
+         paeth_sum = _mm_add_epi64(paeth_sum, _mm_sad_epu8(paeth, bias));
+      }
+
+      i += 16;
+   }
+
+   sums[0] += total(none_sum);
+   sums[1] += total(sub_sum);
+   sums[2] += total(up_sum);
+   sums[3] += total(avg_sum);
+   sums[4] += total(paeth_sum);
+
+   for (i = 0, filter = PNG_FILTER_NONE; i < 5; i++, filter <<= 1)
+   {
+      if ((filters & filter) != 0 && sums[i] < mins)
+      {
+         mins = sums[i];
+         best = filter;
+      }
+   }
+
+   return best;
+}
+
+png_bytep
+png_write_filter_row_sse2(png_bytep row, png_const_bytep prev, png_bytep out,
+    size_t row_bytes, unsigned int bpp, unsigned int filters)
+{
+   size_t i;
+
+   png_debug(1, "in png_write_filter_row_sse2");
+
+   filters &= PNG_ALL_FILTERS;
+
+   /* Step over the filter bytes; all that follows is about the pixels. */
+   row++;
+   if (prev != NULL)
+      prev++;
+
+   /* If there is only one filter then there is nothing to choose. */
+   if ((filters & (filters - 1)) != 0)
+      filters = select_filter(row, prev, row_bytes, bpp, filters);
+
+   switch (filters)
+   {
+      case PNG_FILTER_SUB:   *out++ = PNG_FILTER_VALUE_SUB; break;
+      case PNG_FILTER_UP:    *out++ = PNG_FILTER_VALUE_UP; break;
+      case PNG_FILTER_AVG:   *out++ = PNG_FILTER_VALUE_AVG; break;
+      case PNG_FILTER_PAETH: *out++ = PNG_FILTER_VALUE_PAETH; break;
+      default:               return row - 1;
+   }
+
+   for (i = 0; i < bpp; i++)
+   {
+      unsigned int b = filters == PNG_FILTER_SUB ? 0 : prev[i];
+
+      out[i] = (png_byte)((row[i] - (filters == PNG_FILTER_AVG ? b / 2 : b)) &
+          0xff);
+   }
+
+   for (; i < row_bytes; i += 16)
+   {
+      __m128i predicted;
+
+      /* Write some of the last bytes twice rather than go past the end. */
+      if (row_bytes - i < 16)
+         i = row_bytes - 16;
+
+      if (filters == PNG_FILTER_UP)
+         predicted = _mm_loadu_si128((const __m128i*)(prev + i));
+
+      else
+      {
+         predicted = _mm_loadu_si128((const __m128i*)(row + i - bpp));
+
+         if (filters != PNG_FILTER_SUB)
+         {
+            __m128i b = _mm_loadu_si128((const __m128i*)(prev + i));
+
+            if (filters == PNG_FILTER_AVG)
+               predicted = average_u8(predicted, b);
+
+            else
+               predicted = paeth_u8(predicted, b,
+                   _mm_loadu_si128((const __m128i*)(prev + i - bpp)));
+         }
+      }
+
+      _mm_storeu_si128((__m128i*)(out + i), _mm_sub_epi8(
+          _mm_loadu_si128((const __m128i*)(row + i)), predicted));
+   }
+
+   return out - 1;
+}
+
+#endif /* PNG_INTEL_SSE_IMPLEMENTATION > 0 */
+#endif /* WRITE_FILTER */

@@ -2597,6 +2597,22 @@ png_write_find_filter(png_structrp png_ptr, png_row_infop row_info)
     */
    best_row = png_ptr->row_buf;
 
+#ifdef PNG_WRITE_FILTER_OPTIMIZATIONS
+   {
+      unsigned int tries = filter_to_do & ~(unsigned int)PNG_FILTER_NONE;
+
+      /* Without 'tst_row' the code below can only try one filter. */
+      if (PNG_SIZE_MAX/128 > row_bytes && row_bytes >= bpp + 16 &&
+          (png_ptr->tst_row != NULL || (tries & (tries - 1)) == 0))
+      {
+         best_row = PNG_WRITE_FILTER_OPTIMIZATIONS(row_buf, png_ptr->prev_row,
+             png_ptr->try_row, row_bytes, bpp, filter_to_do);
+         png_write_filtered_row(png_ptr, best_row, row_bytes+1);
+         return;
+      }
+   }
+#endif
+
    if (PNG_SIZE_MAX/128 <= row_bytes)
    {
       /* Overflow can occur in the calculation, just select the lowest set

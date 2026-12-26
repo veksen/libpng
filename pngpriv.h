@@ -245,6 +245,7 @@
 
 #   if PNG_INTEL_SSE_IMPLEMENTATION > 0
 #      define PNG_FILTER_OPTIMIZATIONS png_init_filter_functions_sse2
+#      define PNG_WRITE_FILTER_OPTIMIZATIONS png_write_filter_row_sse2
 #   endif
 #else
 #   define PNG_INTEL_SSE_IMPLEMENTATION 0
@@ -1687,6 +1688,20 @@ PNG_INTERNAL_FUNCTION(void, png_read_filter_row_paeth3_rvv,
    PNG_EMPTY);
 PNG_INTERNAL_FUNCTION(void, png_read_filter_row_paeth4_rvv,
    (png_row_infop row_info, png_bytep row, png_const_bytep prev_row),
+   PNG_EMPTY);
+#endif
+
+#ifdef PNG_WRITE_FILTER_OPTIMIZATIONS
+/* Choose one of 'filters', a set of PNG_FILTER_ flags, in the same way as
+ * png_write_find_filter and return the filtered row: 'row' itself if that is
+ * PNG_FILTER_NONE, otherwise 'out'.  All three rows start with the filter byte.
+ * There must be at least sixteen bytes after the first pixel, a sum of the
+ * distances must fit in a size_t, and 'prev' may only be NULL if 'filters' does
+ * not need it.
+ */
+PNG_INTERNAL_FUNCTION(png_bytep, PNG_WRITE_FILTER_OPTIMIZATIONS,
+   (png_bytep row, png_const_bytep prev, png_bytep out, size_t row_bytes,
+   unsigned int bpp, unsigned int filters),
    PNG_EMPTY);
 #endif
 
